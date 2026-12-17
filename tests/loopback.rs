@@ -466,6 +466,63 @@ fn outbound_budget_is_enforced() {
     });
 }
 
+/// What is being written still counts: a peer that does not read holds the
+/// budget, not the budget and a write as large again.
+#[test]
+fn a_write_under_way_counts_in_the_budget() {
+    slopio::main_thread_with::<Ring, _>(async {
+        let (mut accept, addr) = listener();
+        let server = spawn(async move {
+            let socket = accept.next().await.unwrap().unwrap();
+            let config = Config {
+                max_outbound_bytes: JAM + 1000,
+                ..jam_config()
+            };
+            let upgrade = Upgrade::read(Plain::<Ring>::new(socket), config).await;
+            let (tx, _rx) = upgrade.unwrap().accept().await.unwrap().split(8);
+            tx.send(Message::Binary(vec![1; JAM])).unwrap();
+            // The write has started, and is stuck.
+            Sleep::during(Duration::from_millis(100)).await;
+            assert_eq!(tx.queued_bytes(), JAM);
+            let more = tx.send(Message::Binary(vec![2; 1001]));
+            assert!(matches!(more, Err(SendError::Full(_))));
+            tx.send(Message::Binary(vec![2; 1000])).unwrap();
+        });
+
+        // Never reads.
+        let _ws = connect::<Ring>(addr, "localhost", "/", jam_config())
+            .await
+            .unwrap();
+        server.await;
+    });
+}
+
+/// Messages without a payload take memory too: the budget bounds them.
+#[test]
+fn empty_messages_are_bounded() {
+    slopio::main_thread_with::<Ring, _>(async {
+        let (mut accept, addr) = listener();
+        let server = spawn(async move {
+            let socket = accept.next().await.unwrap().unwrap();
+            let config = Config {
+                max_outbound_bytes: 1000,
+                ..Config::default()
+            };
+            let upgrade = Upgrade::read(Plain::<Ring>::new(socket), config).await;
+            let (tx, _rx) = upgrade.unwrap().accept().await.unwrap().split(8);
+            // The connection task has not run yet: they all wait.
+            let sent = (0..10_000).take_while(|_| tx.send(Message::text("")).is_ok());
+            let sent = sent.count();
+            assert!((50..1000).contains(&sent), "{sent} messages queued");
+        });
+
+        let _ws = connect::<Ring>(addr, "localhost", "/", Config::default())
+            .await
+            .unwrap();
+        server.await;
+    });
+}
+
 /// A server may only name a subprotocol the client offered.
 #[test]
 fn subprotocol_must_be_offered() {

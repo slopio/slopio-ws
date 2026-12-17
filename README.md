@@ -99,7 +99,7 @@ memory a single connection may hold, and every duration is up to one hour.
 | `ping_interval` | 20 s | keepalive pings from `split` |
 | `close_timeout` | 5 s | wait for the peer's close frame, then drop it |
 | `write_timeout` | 30 s | a write the peer does not take fails the connection |
-| `max_outbound_bytes` | 4 MiB | `split`'s queue for a peer that does not read |
+| `max_outbound_bytes` | 4 MiB | `split`: bytes sent and not yet written, for a peer that does not read |
 | `allowed_origins` | any | browser `Origin` allow-list, else 403 |
 
 Servers that authenticate with cookies should set `allowed_origins`: without

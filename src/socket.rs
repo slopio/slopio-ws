@@ -74,8 +74,9 @@ pub struct Config {
     /// with `TimedOut`: a peer that stops reading cannot hold it open. The
     /// timer is armed only once a write has to wait. Default 30 s.
     pub write_timeout: Duration,
-    /// With [`split`](WebSocket::split), payload bytes queued for a peer that
-    /// does not read them; past this, sends are refused. Default 4 MiB.
+    /// With [`split`](WebSocket::split), payload bytes sent to a peer that
+    /// does not read them, until they are written to the socket; past this,
+    /// sends are refused. Default 4 MiB.
     pub max_outbound_bytes: usize,
     /// Servers: when not empty, the upgrade is refused with 403 unless the
     /// request's `Origin` is one of these, compared case-insensitively, e.g.
@@ -609,6 +610,11 @@ impl<W: TransportWrite> WriteSide<W> {
             spare: Vec::new(),
             shut_down: false,
         }
+    }
+
+    /// Everything fed so far is written.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.out.is_empty()
     }
 
     pub(crate) async fn feed(&mut self, shared: &Shared, message: Message) -> io::Result<()> {

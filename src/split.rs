@@ -1,39 +1,188 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use slopio::channels::{
-    BoundedReceiver, BoundedSender, Receiver, Sender, bounded_channel, unbounded_channel,
-};
 use slopio::runtime::select::{SelectResult5, select5};
 use slopio::runtime::time::Sleep;
 use slopio::spawn;
 
 use crate::control::ControlBuf;
 use crate::message::{CloseFrame, Message};
+use crate::shutdown::Shutdown;
 use crate::socket::WebSocket;
 use crate::transport::Transport;
+
+/// What the message queue may take whatever the budget, beside the payloads:
+/// a small budget still holds a few dozen small messages.
+const MIN_SLOTS: usize = 4096;
+
+/// Room an empty message queue keeps for the next messages.
+const SPARE_SLOTS: usize = 64;
 
 /// Queues outgoing messages for the connection task. Sending never waits;
 /// a [`Message::Close`] starts the closing handshake. Dropping the sender
 /// closes the connection with 1000 once what was queued is out.
 pub struct WsSender {
-    tx: Sender<Message>,
     shared: Rc<Shared>,
 }
 
-/// What the sender and the connection task both see.
+/// What the two handles and the connection task share: the only allocation
+/// `split` makes besides the task itself.
 struct Shared {
     /// Nothing more can be sent: a close frame went either way, or the
     /// connection failed. Set as soon as that is known, though the connection
     /// may take a while longer to end.
     done: Cell<bool>,
-    /// Payload bytes queued and not yet sent.
+    /// The connection task is over.
+    ended: Cell<bool>,
+    sender_gone: Cell<bool>,
+    receiver_gone: Cell<bool>,
+
+    outbound: RefCell<VecDeque<Message>>,
+    /// Payload bytes sent by the program and not yet written to the socket,
+    /// whether still in `outbound` or in the write under way.
     queued: Cell<usize>,
     budget: usize,
+
+    inbound: RefCell<VecDeque<io::Result<Message>>>,
+    inbound_capacity: usize,
+
+    /// The connection task, waiting for something to send or for room in
+    /// `inbound`.
+    task: Cell<Option<Waker>>,
+    receivers: RefCell<Waiting>,
+}
+
+impl Shared {
+    fn wake_task(&self) {
+        if let Some(waker) = self.task.take() {
+            waker.wake();
+        }
+    }
+
+    fn park_task(&self, cx: &Context<'_>) {
+        let parked = self.task.take().filter(|w| w.will_wake(cx.waker()));
+        self.task
+            .set(Some(parked.unwrap_or_else(|| cx.waker().clone())));
+    }
+
+    fn wake_receivers(&self) {
+        let waiting = std::mem::take(&mut *self.receivers.borrow_mut());
+        waiting
+            .first
+            .into_iter()
+            .chain(waiting.rest)
+            .for_each(Waker::wake);
+    }
+
+    /// Ready once there is something to send (`true`), or once there never
+    /// will be (`false`).
+    fn poll_outbound(&self, cx: &Context<'_>) -> Poll<bool> {
+        if !self.outbound.borrow().is_empty() {
+            return Poll::Ready(true);
+        }
+        if self.sender_gone.get() {
+            return Poll::Ready(false);
+        }
+        self.park_task(cx);
+        Poll::Pending
+    }
+
+    /// Hand `item` to the receiver, once it has room. `false` if it is gone.
+    async fn deliver(&self, item: io::Result<Message>) -> bool {
+        let mut item = Some(item);
+        poll_fn(|cx| {
+            if self.receiver_gone.get() {
+                return Poll::Ready(false);
+            }
+            let mut inbound = self.inbound.borrow_mut();
+            if inbound.len() >= self.inbound_capacity {
+                self.park_task(cx);
+                return Poll::Pending;
+            }
+            inbound.extend(item.take());
+            drop(inbound);
+            self.wake_receivers();
+            Poll::Ready(true)
+        })
+        .await
+    }
+
+    fn poll_inbound(&self, cx: &Context<'_>) -> Poll<Option<io::Result<Message>>> {
+        let item = self.inbound.borrow_mut().pop_front();
+        if let Some(item) = item {
+            // The task may be waiting for that room.
+            self.wake_task();
+            return Poll::Ready(Some(item));
+        }
+        if self.ended.get() {
+            return Poll::Ready(None);
+        }
+        self.receivers.borrow_mut().register(cx.waker());
+        Poll::Pending
+    }
+
+    /// These payload bytes are with the kernel: they no longer count.
+    fn release(&self, written: usize) {
+        self.queued.set(self.queued.get() - written);
+    }
+
+    /// A burst is over: do not hold its room for every idle connection.
+    fn shrink(&self) {
+        let mut outbound = self.outbound.borrow_mut();
+        if outbound.is_empty() && outbound.capacity() > SPARE_SLOTS {
+            *outbound = VecDeque::new();
+        }
+    }
+
+    /// Drop what is queued: it can no longer be sent.
+    fn discard(&self) {
+        let dropped = std::mem::take(&mut *self.outbound.borrow_mut());
+        self.release(dropped.iter().map(Message::payload_len).sum());
+    }
+}
+
+/// Tasks waiting in [`WsReceiver::recv`]: nearly always one, kept inline.
+/// Each wake-up wakes them all, so one that was cancelled loses nothing.
+#[derive(Default)]
+struct Waiting {
+    first: Option<Waker>,
+    rest: Vec<Waker>,
+}
+
+impl Waiting {
+    fn register(&mut self, waker: &Waker) {
+        if self.first.is_none() {
+            self.first = Some(waker.clone());
+        } else if !self
+            .first
+            .iter()
+            .chain(&self.rest)
+            .any(|w| w.will_wake(waker))
+        {
+            self.rest.push(waker.clone());
+        }
+    }
+}
+
+/// Held by the connection task: however it ends, the handles are told.
+struct Ended(Rc<Shared>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.done.set(true);
+        self.0.ended.set(true);
+        self.0.outbound.take();
+        self.0.queued.set(0);
+        // Nothing to wake any more, and a waker keeps the task's memory.
+        self.0.task.take();
+        self.0.wake_receivers();
+    }
 }
 
 /// Why [`WsSender::send`] handed the message back.
@@ -41,8 +190,8 @@ struct Shared {
 pub enum SendError {
     /// The connection is closing, or over.
     Closed(Message),
-    /// `Config::max_outbound_bytes` are already queued: the peer is not
-    /// reading. Retry later, or drop the connection.
+    /// `Config::max_outbound_bytes` are already waiting to be written: the
+    /// peer is not reading. Retry later, or drop the connection.
     Full(Message),
 }
 
@@ -66,14 +215,19 @@ impl WsSender {
             return Err(SendError::Closed(message));
         }
         let queued = shared.queued.get() + message.payload_len();
-        if queued > shared.budget {
+        let mut outbound = shared.outbound.borrow_mut();
+        // Empty messages take memory too: their number is bounded with it.
+        let slots = (outbound.len() + 1) * size_of::<Message>();
+        if queued > shared.budget || slots > shared.budget.max(MIN_SLOTS) {
             return Err(SendError::Full(message));
         }
         shared.queued.set(queued);
         if let Message::Close(_) = message {
             shared.done.set(true);
         }
-        self.tx.send(message);
+        outbound.push_back(message);
+        drop(outbound);
+        shared.wake_task();
         Ok(())
     }
 
@@ -84,9 +238,16 @@ impl WsSender {
         self.shared.done.get()
     }
 
-    /// Payload bytes waiting to go out.
+    /// Payload bytes not yet written to the socket.
     pub fn queued_bytes(&self) -> usize {
         self.shared.queued.get()
+    }
+}
+
+impl Drop for WsSender {
+    fn drop(&mut self) {
+        self.shared.sender_gone.set(true);
+        self.shared.wake_task();
     }
 }
 
@@ -94,12 +255,20 @@ impl WsSender {
 /// answered by the time they show up here. Yields `None` after the close
 /// handshake, or after the error that ended the connection.
 pub struct WsReceiver {
-    rx: BoundedReceiver<io::Result<Message>>,
+    shared: Rc<Shared>,
 }
 
 impl WsReceiver {
     pub async fn recv(&self) -> Option<io::Result<Message>> {
-        self.rx.recv().await
+        poll_fn(|cx| self.shared.poll_inbound(cx)).await
+    }
+}
+
+impl Drop for WsReceiver {
+    fn drop(&mut self) {
+        self.shared.receiver_gone.set(true);
+        self.shared.inbound.take();
+        self.shared.wake_task();
     }
 }
 
@@ -114,77 +283,85 @@ impl<T: Transport + 'static> WebSocket<T> {
     /// throttles the peer through TCP. Outgoing, at most
     /// `Config::max_outbound_bytes` wait for a peer that does not read.
     pub fn split(self, inbound_capacity: usize) -> (WsSender, WsReceiver) {
-        let (out_tx, out_rx) = unbounded_channel();
-        let (in_tx, in_rx) = bounded_channel(inbound_capacity.max(1));
         let shared = Rc::new(Shared {
             done: Cell::new(false),
+            ended: Cell::new(false),
+            sender_gone: Cell::new(false),
+            receiver_gone: Cell::new(false),
+            outbound: RefCell::default(),
             queued: Cell::new(0),
             budget: self.config().max_outbound_bytes,
+            inbound: RefCell::default(),
+            inbound_capacity: inbound_capacity.max(1),
+            task: Cell::default(),
+            receivers: RefCell::default(),
         });
-        spawn(drive(self, out_rx, in_tx, shared.clone()));
-        (WsSender { tx: out_tx, shared }, WsReceiver { rx: in_rx })
+        let ended = Ended(shared.clone());
+        let mut ws = self;
+        // Run through references: moved into a function of its own, the
+        // socket would take its size twice in the task.
+        spawn(async move {
+            let shared = &*ended.0;
+            if let Err(e) = pump(&mut ws, shared).await {
+                shared.done.set(true);
+                // Best effort: the peer may be gone, and so may the receiver.
+                let _ = ws.flush().await;
+                shared.deliver(Err(e)).await;
+            }
+        });
+        let sender = WsSender {
+            shared: shared.clone(),
+        };
+        (sender, WsReceiver { shared })
     }
-}
-
-async fn drive<T: Transport>(
-    mut ws: WebSocket<T>,
-    outbound: Receiver<Message>,
-    inbound: BoundedSender<io::Result<Message>>,
-    shared: Rc<Shared>,
-) {
-    let result = pump(&mut ws, &outbound, &inbound, &shared).await;
-    shared.done.set(true);
-    if let Err(e) = result {
-        // Best effort: the peer may be gone, and so may the receiver.
-        let _ = ws.flush().await;
-        let _ = inbound.send(Err(e)).await;
-    }
-    drop(outbound);
-}
-
-/// What one write carries: messages from the senders, a keepalive ping, a
-/// close; always followed by the pongs and close reply reading owes.
-struct Job {
-    batch: Vec<Message>,
-    ping: bool,
-    close: Option<Option<CloseFrame>>,
 }
 
 // The write half is borrowed across awaits on purpose: by the write in
 // flight, its only holder, and on the way out once `finish` has ended it.
 #[allow(clippy::await_holding_refcell_ref)]
-async fn pump<T: Transport>(
-    ws: &mut WebSocket<T>,
-    outbound: &Receiver<Message>,
-    inbound: &BoundedSender<io::Result<Message>>,
-    shared: &Shared,
-) -> io::Result<()> {
+async fn pump<T: Transport>(ws: &mut WebSocket<T>, shared: &Shared) -> io::Result<()> {
     let ping_interval = ws.config().ping_interval;
     let mut keepalive = ping_interval.map(Sleep::during);
     // Built once and kept: a select loop re-polls it without re-registering.
-    let mut stop = ws.watched().map(|shutdown| Box::pin(shutdown.triggered()));
+    let mut stop = ws.watched().map(Shutdown::triggered);
     let (read, write, state) = ws.parts();
 
     // One write at a time, kept in flight across turns of the loop, so the
     // socket is read while the peer takes its time with what we send.
-    let run = |job: Job| async move {
+    // It carries what the program sent by now, then a keepalive ping or a
+    // close, with the pongs and close reply reading owes.
+    let run = |ping: bool, close: Option<Option<CloseFrame>>| async move {
         let mut writer = write.borrow_mut();
-        let size: usize = job.batch.iter().map(Message::payload_len).sum();
-        shared.queued.set(shared.queued.get() - size);
-        for message in job.batch {
-            // Nothing may follow our close frame: what was queued is dropped.
+        // No more than that, or a program that never stops sending would keep
+        // the pings and the close after it waiting.
+        let batch = shared.outbound.borrow().len();
+        let mut fed = 0;
+        for _ in 0..batch {
+            let Some(message) = shared.outbound.borrow_mut().pop_front() else {
+                break;
+            };
+            fed += message.payload_len();
+            writer.feed(state, message).await?;
+            // Nothing may follow our close frame.
             if state.close_sent() {
+                shared.discard();
                 break;
             }
-            writer.feed(state, message).await?;
+            // Feeding wrote what had piled up.
+            if writer.is_empty() {
+                shared.release(std::mem::take(&mut fed));
+            }
         }
-        if job.ping && !state.close_sent() {
+        if ping && !state.close_sent() {
             writer.feed(state, Message::Ping(ControlBuf::new())).await?;
         }
-        match job.close {
-            Some(frame) if !state.close_sent() => writer.close(state, frame).await,
-            _ => writer.flush(state).await,
+        match close {
+            Some(frame) if !state.close_sent() => writer.close(state, frame).await?,
+            _ => writer.flush(state).await?,
         }
+        shared.release(fed);
+        shared.shrink();
+        Ok(())
     };
     let mut writing = pin!(None);
     let mut close_next: Option<Option<CloseFrame>> = None;
@@ -196,14 +373,11 @@ async fn pump<T: Transport>(
         // `next` is cancel-safe, so losing the race to the others costs nothing.
         let event = select5(
             poll_fn(|cx| read.poll_next(state, cx)),
-            async {
-                // Taken only when the writer is free: the rest waits in the
-                // channel, within the senders' budget.
-                match outbound_open && !busy {
-                    true => outbound.recv_all().await,
-                    false => std::future::pending().await,
-                }
-            },
+            // Taken only when the writer is free.
+            poll_fn(|cx| match outbound_open && !busy {
+                true => shared.poll_outbound(cx),
+                false => Poll::Pending,
+            }),
             async {
                 match writing.as_mut().as_pin_mut() {
                     Some(job) => job.await,
@@ -229,7 +403,7 @@ async fn pump<T: Transport>(
                 if let Message::Close(_) = message {
                     shared.done.set(true);
                 }
-                if inbound.send(Ok(message)).await.is_err() {
+                if !shared.deliver(Ok(message)).await {
                     // Nobody listens any more.
                     shared.done.set(true);
                     finish(writing.as_mut()).await;
@@ -241,7 +415,7 @@ async fn pump<T: Transport>(
                 Sleep::during(Duration::from_millis(1)).await;
             }
             SelectResult5::First(Some(Err(e))) => {
-                // The close it owes goes out with `drive`'s last flush.
+                // The close it owes goes out with the task's last flush.
                 shared.done.set(true);
                 finish(writing.as_mut()).await;
                 return Err(e);
@@ -250,14 +424,8 @@ async fn pump<T: Transport>(
                 finish(writing.as_mut()).await;
                 return write.borrow_mut().flush(state).await;
             }
-            SelectResult5::Second(Some(batch)) => {
-                writing.set(Some(run(Job {
-                    batch,
-                    ping: false,
-                    close: None,
-                })));
-            }
-            SelectResult5::Second(None) => {
+            SelectResult5::Second(true) => writing.set(Some(run(false, None))),
+            SelectResult5::Second(false) => {
                 outbound_open = false;
                 close_next.get_or_insert(None);
             }
@@ -287,11 +455,8 @@ async fn pump<T: Transport>(
         // read brought in once it is all read.
         let owed = state.owes() && !read.has_ready();
         if writing.is_none() && (close_next.is_some() || ping_next || owed) {
-            writing.set(Some(run(Job {
-                batch: Vec::new(),
-                ping: std::mem::take(&mut ping_next),
-                close: close_next.take(),
-            })));
+            let ping = std::mem::take(&mut ping_next);
+            writing.set(Some(run(ping, close_next.take())));
         }
     }
 }
