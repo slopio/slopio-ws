@@ -497,6 +497,42 @@ fn a_write_under_way_counts_in_the_budget() {
     });
 }
 
+/// Closing is how to get rid of a peer that does not read: no queue is too
+/// full for it.
+#[test]
+fn a_full_queue_still_takes_a_close() {
+    slopio::main_thread_with::<Ring, _>(async {
+        let (mut accept, addr) = listener();
+        let server = spawn(async move {
+            let socket = accept.next().await.unwrap().unwrap();
+            let config = Config {
+                max_outbound_bytes: 5,
+                ..Config::default()
+            };
+            let upgrade = Upgrade::read(Plain::<Ring>::new(socket), config).await;
+            let (tx, rx) = upgrade.unwrap().accept().await.unwrap().split(8);
+            tx.send(Message::text("12345")).unwrap();
+            let more = tx.send(Message::text("6"));
+            assert!(matches!(more, Err(SendError::Full(_))));
+            let bye = CloseFrame {
+                code: 1000,
+                reason: "bye".into(),
+            };
+            tx.send(Message::Close(Some(bye))).unwrap();
+            while rx.recv().await.is_some() {}
+        });
+
+        let (mut ws, _) = connect::<Ring>(addr, "localhost", "/", Config::default())
+            .await
+            .unwrap();
+        assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("12345"));
+        let close = ws.next().await.unwrap().unwrap();
+        assert!(matches!(close, Message::Close(Some(f)) if f.code == 1000));
+        ws.flush().await.unwrap();
+        server.await;
+    });
+}
+
 /// Messages without a payload take memory too: the budget bounds them.
 #[test]
 fn empty_messages_are_bounded() {

@@ -208,7 +208,8 @@ impl std::error::Error for SendError {}
 
 impl WsSender {
     /// Queue a message, within the outbound budget. After a
-    /// [`Message::Close`], or once the peer closed, every send is refused.
+    /// [`Message::Close`], or once the peer closed, every send is refused. The
+    /// close itself is taken however full the queue is.
     pub fn send(&self, message: Message) -> Result<(), SendError> {
         let shared = &self.shared;
         if shared.done.get() {
@@ -218,13 +219,13 @@ impl WsSender {
         let mut outbound = shared.outbound.borrow_mut();
         // Empty messages take memory too: their number is bounded with it.
         let slots = (outbound.len() + 1) * size_of::<Message>();
-        if queued > shared.budget || slots > shared.budget.max(MIN_SLOTS) {
+        if let Message::Close(_) = message {
+            // Small, and the last: a full queue is no reason to refuse it.
+            shared.done.set(true);
+        } else if queued > shared.budget || slots > shared.budget.max(MIN_SLOTS) {
             return Err(SendError::Full(message));
         }
         shared.queued.set(queued);
-        if let Message::Close(_) = message {
-            shared.done.set(true);
-        }
         outbound.push_back(message);
         drop(outbound);
         shared.wake_task();
