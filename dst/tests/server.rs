@@ -688,8 +688,10 @@ async fn echo_split(ws: WebSocket<Plain<DstRing>>, plan: &Plan, quits: Option<us
                         code: 1000,
                         reason: "bye".to_owned(),
                     })));
+                    assert!(tx.is_closed(), "open to sends after our close");
                 }
             }
+            Ok(Message::Close(_)) => assert!(tx.is_closed(), "open to sends after theirs"),
             Ok(_) => {}
         }
     }

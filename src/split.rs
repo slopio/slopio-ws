@@ -27,6 +27,9 @@ pub struct WsSender {
 
 /// What the sender and the connection task both see.
 struct Shared {
+    /// Nothing more can be sent: a close frame went either way, or the
+    /// connection failed. Set as soon as that is known, though the connection
+    /// may take a while longer to end.
     done: Cell<bool>,
     /// Payload bytes queued and not yet sent.
     queued: Cell<usize>,
@@ -36,7 +39,7 @@ struct Shared {
 /// Why [`WsSender::send`] handed the message back.
 #[derive(Debug)]
 pub enum SendError {
-    /// The connection is over.
+    /// The connection is closing, or over.
     Closed(Message),
     /// `Config::max_outbound_bytes` are already queued: the peer is not
     /// reading. Retry later, or drop the connection.
@@ -55,7 +58,8 @@ impl std::fmt::Display for SendError {
 impl std::error::Error for SendError {}
 
 impl WsSender {
-    /// Queue a message, within the outbound budget.
+    /// Queue a message, within the outbound budget. After a
+    /// [`Message::Close`], or once the peer closed, every send is refused.
     pub fn send(&self, message: Message) -> Result<(), SendError> {
         let shared = &self.shared;
         if shared.done.get() {
@@ -66,10 +70,16 @@ impl WsSender {
             return Err(SendError::Full(message));
         }
         shared.queued.set(queued);
+        if let Message::Close(_) = message {
+            shared.done.set(true);
+        }
         self.tx.send(message);
         Ok(())
     }
 
+    /// Whether [`send`](Self::send) would refuse any message: worth a look
+    /// before building one. A peer that vanished is only found out by
+    /// `Config::idle_timeout`.
     pub fn is_closed(&self) -> bool {
         self.shared.done.get()
     }
@@ -216,8 +226,12 @@ async fn pump<T: Transport>(
         .await;
         match event {
             SelectResult5::First(Some(Ok(message))) => {
+                if let Message::Close(_) = message {
+                    shared.done.set(true);
+                }
                 if inbound.send(Ok(message)).await.is_err() {
                     // Nobody listens any more.
+                    shared.done.set(true);
                     finish(writing.as_mut()).await;
                     return write.borrow_mut().close(state, None).await;
                 }
@@ -228,6 +242,7 @@ async fn pump<T: Transport>(
             }
             SelectResult5::First(Some(Err(e))) => {
                 // The close it owes goes out with `drive`'s last flush.
+                shared.done.set(true);
                 finish(writing.as_mut()).await;
                 return Err(e);
             }

@@ -726,6 +726,69 @@ fn a_peer_that_does_not_read_times_out() {
     });
 }
 
+/// Nothing may follow our close frame, so a send after it is refused at once,
+/// not queued to be dropped. What was sent before it still arrives.
+#[test]
+fn nothing_is_queued_behind_our_close() {
+    slopio::main_thread_with::<Ring, _>(async {
+        let (mut accept, addr) = listener();
+        let server = spawn(async move {
+            let socket = accept.next().await.unwrap().unwrap();
+            let upgrade = Upgrade::read(Plain::<Ring>::new(socket), Config::default()).await;
+            let (tx, rx) = upgrade.unwrap().accept().await.unwrap().split(8);
+            tx.send(Message::text("last")).unwrap();
+            assert!(!tx.is_closed());
+            tx.send(Message::Close(None)).unwrap();
+            // The client has not even seen it yet.
+            assert!(tx.is_closed());
+            let late = Message::text("late");
+            match tx.send(late.clone()) {
+                Err(SendError::Closed(back)) => assert_eq!(back, late),
+                other => panic!("expected Closed, got {other:?}"),
+            }
+            assert_eq!(rx.recv().await.unwrap().unwrap(), Message::Close(None));
+            assert!(rx.recv().await.is_none());
+        });
+
+        let (mut ws, _) = connect::<Ring>(addr, "localhost", "/", Config::default())
+            .await
+            .unwrap();
+        assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("last"));
+        assert_eq!(ws.next().await.unwrap().unwrap(), Message::Close(None));
+        ws.flush().await.unwrap();
+        server.await;
+    });
+}
+
+/// A peer that closed takes nothing more: sends are refused from then on,
+/// even while a write it never read is still stuck.
+#[test]
+fn nothing_is_queued_for_a_peer_that_closed() {
+    slopio::main_thread_with::<Ring, _>(async {
+        let (mut accept, addr) = listener();
+        let server = spawn(async move {
+            let socket = accept.next().await.unwrap().unwrap();
+            let upgrade = Upgrade::read(Plain::<Ring>::new(socket), jam_config()).await;
+            let (tx, rx) = upgrade.unwrap().accept().await.unwrap().split(8);
+            assert!(tx.send(Message::Binary(vec![1; JAM])).is_ok());
+            let close = rx.recv().await.unwrap().unwrap();
+            assert_eq!(close, Message::Close(None));
+            assert!(tx.is_closed());
+            let late = tx.send(Message::text("late"));
+            assert!(matches!(late, Err(SendError::Closed(_))));
+        });
+
+        // Closes, and never reads.
+        let (mut ws, _) = connect::<Ring>(addr, "localhost", "/", jam_config())
+            .await
+            .unwrap();
+        // By then the server's write is stuck.
+        Sleep::during(Duration::from_millis(100)).await;
+        ws.close(None).await.unwrap();
+        server.await;
+    });
+}
+
 /// The kernel may still read the payload of a write that timed out, so it
 /// cannot come back: the send must report that, not panic.
 #[test]
