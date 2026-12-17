@@ -86,67 +86,70 @@ impl From<slopio_tls::HandshakeError> for HandshakeError {
     }
 }
 
-/// A parsed request or response head.
+/// A parsed request or response head. It keeps the text it was read into, and
+/// hands out slices of it: however many headers, nothing else is allocated.
 #[derive(Debug, Clone)]
 pub struct Head {
-    /// `GET /path HTTP/1.1` or `HTTP/1.1 101 Switching Protocols`.
-    pub start_line: String,
-    pub headers: Vec<(String, String)>,
+    /// All of it, checked by `parse`: a start line, then `name: value` lines.
+    text: String,
 }
 
 impl Head {
-    fn parse(raw: &[u8]) -> Result<Self, HandshakeError> {
-        let text =
-            std::str::from_utf8(raw).map_err(|_| HandshakeError::Invalid("non UTF-8 head"))?;
-        let mut lines = text.split("\r\n").filter(|l| !l.is_empty());
-        let start_line = lines
-            .next()
-            .ok_or(HandshakeError::Invalid("empty head"))?
-            .to_owned();
-        if !is_field_value(&start_line) {
+    fn parse(raw: Vec<u8>) -> Result<Self, HandshakeError> {
+        let text = String::from_utf8(raw).map_err(|_| HandshakeError::Invalid("non UTF-8 head"))?;
+        let mut lines = lines(&text);
+        let start_line = lines.next().ok_or(HandshakeError::Invalid("empty head"))?;
+        if !is_field_value(start_line) {
             return Err(HandshakeError::Invalid(
                 "control character in the start line",
             ));
         }
-        let headers = lines
-            .map(|line| {
-                // Lines are split on CRLF only: a lone CR or LF left inside a
-                // value would let it smuggle a header into anything echoing it.
-                if !is_field_value(line) {
-                    return Err(HandshakeError::Invalid("control character in a header"));
-                }
-                // A token right up to the colon: no space before it (RFC 9112
-                // §5.1), no folded continuation line.
-                match line.split_once(':') {
-                    Some((name, value)) if is_token(name) => {
-                        Ok((name.to_owned(), value.trim().to_owned()))
-                    }
-                    _ => Err(HandshakeError::Invalid("malformed header line")),
-                }
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Self {
-            start_line,
-            headers,
-        })
+        for line in lines {
+            // Lines are split on CRLF only: a lone CR or LF left inside a
+            // value would let it smuggle a header into anything echoing it.
+            if !is_field_value(line) {
+                return Err(HandshakeError::Invalid("control character in a header"));
+            }
+            // A token right up to the colon: no space before it (RFC 9112
+            // §5.1), no folded continuation line.
+            if !line.split_once(':').is_some_and(|(name, _)| is_token(name)) {
+                return Err(HandshakeError::Invalid("malformed header line"));
+            }
+        }
+        Ok(Self { text })
+    }
+
+    /// `GET /path HTTP/1.1` or `HTTP/1.1 101 Switching Protocols`.
+    pub fn start_line(&self) -> &str {
+        lines(&self.text).next().unwrap_or_default()
+    }
+
+    /// Every header in order, as name and value.
+    pub fn headers(&self) -> impl Iterator<Item = (&str, &str)> {
+        lines(&self.text)
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name, value.trim()))
     }
 
     /// First value of a header, by case-insensitive name.
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
+        self.headers()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+            .map(|(_, v)| v)
     }
 
     /// Whether a comma-separated header lists `token`, case-insensitively.
     fn has_token(&self, name: &str, token: &str) -> bool {
-        self.headers
-            .iter()
+        self.headers()
             .filter(|(n, _)| n.eq_ignore_ascii_case(name))
             .flat_map(|(_, v)| v.split(','))
             .any(|t| t.trim().eq_ignore_ascii_case(token))
     }
+}
+
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split("\r\n").filter(|line| !line.is_empty())
 }
 
 /// A WebSocket upgrade request, read and validated but not answered yet:
@@ -156,7 +159,6 @@ pub struct Upgrade<T: Transport> {
     reader: T::Reader,
     writer: T::Writer,
     head: Head,
-    key: String,
     leftover: Vec<u8>,
     config: Config,
 }
@@ -169,19 +171,15 @@ impl<T: Transport> Upgrade<T> {
     pub async fn read(transport: T, config: Config) -> Result<Self, HandshakeError> {
         let (mut reader, mut writer) = transport.into_split();
         let (raw, leftover) = within(&config, read_head(&mut reader)).await?;
-        let checked = match Head::parse(&raw) {
-            Ok(head) => match validate_request(&head, &config) {
-                Ok(key) => Ok((key.to_owned(), head)),
-                Err(refusal) => Err(refusal),
-            },
+        let checked = match Head::parse(raw) {
+            Ok(head) => validate_request(&head, &config).map(|()| head),
             Err(HandshakeError::Invalid(why)) => Err((400, why)),
             Err(_) => Err((400, "malformed head")),
         };
         match checked {
-            Ok((key, head)) => Ok(Self {
+            Ok(head) => Ok(Self {
                 reader,
                 writer,
-                key,
                 head,
                 leftover,
                 config,
@@ -219,14 +217,13 @@ impl<T: Transport> Upgrade<T> {
 
     /// Request target, e.g. `/chat?room=1`.
     pub fn path(&self) -> &str {
-        self.head.start_line.split(' ').nth(1).unwrap_or("/")
+        self.head.start_line().split(' ').nth(1).unwrap_or("/")
     }
 
     /// Subprotocols the client offered, in its order of preference.
     pub fn protocols(&self) -> impl Iterator<Item = &str> {
         self.head
-            .headers
-            .iter()
+            .headers()
             .filter(|(n, _)| n.eq_ignore_ascii_case("sec-websocket-protocol"))
             .flat_map(|(_, v)| v.split(','))
             .map(str::trim)
@@ -250,14 +247,21 @@ impl<T: Transport> Upgrade<T> {
                 "subprotocol not offered by the client",
             ));
         }
-        let protocol = protocol
-            .map(|p| format!("Sec-WebSocket-Protocol: {p}\r\n"))
-            .unwrap_or_default();
-        let response = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-             Sec-WebSocket-Accept: {}\r\n{protocol}\r\n",
-            accept_key(&self.key),
+        let key = self.head.header("sec-websocket-key");
+        let accept = accept_digest(key.expect("checked by `read`"));
+        // The request is done with: the response is written over it.
+        let mut response = self.head.text;
+        response.clear();
+        response.push_str(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Accept: ",
         );
+        base64(accept.as_ref(), &mut response);
+        if let Some(p) = protocol {
+            response.push_str("\r\nSec-WebSocket-Protocol: ");
+            response.push_str(p);
+        }
+        response.push_str("\r\n\r\n");
         answer(&mut self.writer, &self.config, response).await?;
         Ok(WebSocket::from_halves(
             self.reader,
@@ -288,8 +292,8 @@ impl<T: Transport> Upgrade<T> {
 }
 
 /// On failure, the status to answer with and why.
-fn validate_request<'h>(head: &'h Head, config: &Config) -> Result<&'h str, (u16, &'static str)> {
-    let mut start = head.start_line.split(' ');
+fn validate_request(head: &Head, config: &Config) -> Result<(), (u16, &'static str)> {
+    let mut start = head.start_line().split(' ');
     if start.next() != Some("GET") {
         return Err((400, "method is not GET"));
     }
@@ -318,7 +322,7 @@ fn validate_request<'h>(head: &'h Head, config: &Config) -> Result<&'h str, (u16
     }
     // 16 random bytes in base64.
     match head.header("sec-websocket-key") {
-        Some(key) if key.len() == 24 => Ok(key),
+        Some(key) if key.len() == 24 => Ok(()),
         _ => Err((400, "missing or malformed Sec-WebSocket-Key")),
     }
 }
@@ -352,7 +356,8 @@ async fn client_exchange<R: TransportRead, W: TransportWrite>(
     validate_client_request(host, path, headers)?;
     let mut nonce = [0; 16];
     aws_lc_rs::rand::fill(&mut nonce).map_err(|_| io::Error::other("system RNG"))?;
-    let key = base64(&nonce);
+    let mut key = String::with_capacity(24);
+    base64(&nonce, &mut key);
     let mut request = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
          Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
@@ -364,7 +369,7 @@ async fn client_exchange<R: TransportRead, W: TransportWrite>(
     writer.send(request.into_bytes()).await.0?;
 
     let (raw, leftover) = read_head(reader).await?;
-    let head = Head::parse(&raw)?;
+    let head = Head::parse(raw)?;
     check_response(&head, &key, headers)?;
     Ok((head, leftover))
 }
@@ -372,7 +377,7 @@ async fn client_exchange<R: TransportRead, W: TransportWrite>(
 /// Whether a response upgrades the request sent with `key` and `headers`.
 fn check_response(head: &Head, key: &str, headers: &[(&str, &str)]) -> Result<(), HandshakeError> {
     let status = head
-        .start_line
+        .start_line()
         .split(' ')
         .nth(1)
         .and_then(|s| s.parse().ok())
@@ -505,13 +510,15 @@ pub mod fuzz {
 
     /// Parse a head, then run on it every check requests and responses get.
     pub fn head(raw: &[u8]) {
-        let Ok(head) = Head::parse(raw) else { return };
+        let Ok(head) = Head::parse(raw.to_vec()) else {
+            return;
+        };
         // What smuggles a header must never survive parsing.
-        for (name, value) in &head.headers {
+        for (name, value) in head.headers() {
             assert!(is_token(name), "{name:?}");
             assert!(is_field_value(value), "{value:?}");
         }
-        assert!(is_field_value(&head.start_line));
+        assert!(is_field_value(head.start_line()));
         let config = Config {
             allowed_origins: &["https://a.example"],
             ..Config::default()
@@ -519,7 +526,7 @@ pub mod fuzz {
         let _ = validate_request(&head, &config);
         let offered = [("Sec-WebSocket-Protocol", "chat, superchat")];
         let _ = check_response(&head, "dGhlIHNhbXBsZSBub25jZQ==", &offered);
-        let path = head.start_line.split(' ').nth(1).unwrap_or("/");
+        let path = head.start_line().split(' ').nth(1).unwrap_or("/");
         let host = head.header("host").unwrap_or("h");
         let _ = validate_client_request(host, path, &[]);
     }
@@ -556,15 +563,21 @@ pub mod fuzz {
 
 /// `Sec-WebSocket-Accept` for a `Sec-WebSocket-Key` (§4.2.2).
 pub fn accept_key(key: &str) -> String {
+    let mut out = String::with_capacity(28);
+    base64(accept_digest(key).as_ref(), &mut out);
+    out
+}
+
+fn accept_digest(key: &str) -> aws_lc_rs::digest::Digest {
     let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY);
     ctx.update(key.as_bytes());
     ctx.update(GUID.as_bytes());
-    base64(ctx.finish().as_ref())
+    ctx.finish()
 }
 
-fn base64(input: &[u8]) -> String {
+/// Append `input` to `out`, in base64.
+fn base64(input: &[u8], out: &mut String) {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for group in input.chunks(3) {
         let n = group
             .iter()
@@ -578,7 +591,6 @@ fn base64(input: &[u8]) -> String {
             })
         });
     }
-    out
 }
 
 #[cfg(test)]
@@ -595,11 +607,18 @@ mod tests {
 
     #[test]
     fn base64_padding() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        let mut out = String::new();
+        for (input, want) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            out.clear();
+            base64(input.as_bytes(), &mut out);
+            assert_eq!(out, want);
+        }
     }
 
     #[test]
@@ -615,9 +634,9 @@ mod tests {
             " folded continuation\r\n",
         ] {
             let raw = format!("{base}{bad}\r\n");
-            assert!(Head::parse(raw.as_bytes()).is_err(), "{bad:?}");
+            assert!(Head::parse(raw.into_bytes()).is_err(), "{bad:?}");
         }
-        assert!(Head::parse(format!("{base}X-Tab: a\tb\r\n\r\n").as_bytes()).is_ok());
+        assert!(Head::parse(format!("{base}X-Tab: a\tb\r\n\r\n").into_bytes()).is_ok());
     }
 
     #[test]
@@ -647,7 +666,7 @@ mod tests {
                      Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
                      {origin}\r\n"
                 )
-                .as_bytes(),
+                .into_bytes(),
             )
             .unwrap()
         };
@@ -664,17 +683,20 @@ mod tests {
         let head = Head::parse(
             b"GET /chat HTTP/1.1\r\nHost: x\r\nUpgrade: WebSocket\r\n\
               Connection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\n\
-              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                .to_vec(),
         )
         .unwrap();
-        assert_eq!(
-            validate_request(&head, &Config::default()),
-            Ok("dGhlIHNhbXBsZSBub25jZQ==")
-        );
+        assert_eq!(head.start_line(), "GET /chat HTTP/1.1");
+        assert_eq!(head.headers().count(), 5);
+        assert_eq!(head.headers().next(), Some(("Host", "x")));
+        assert_eq!(head.header("UPGRADE"), Some("WebSocket"));
+        assert_eq!(validate_request(&head, &Config::default()), Ok(()));
 
         let old = Head::parse(
             b"GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\
-              Sec-WebSocket-Version: 8\r\n\r\n",
+              Sec-WebSocket-Version: 8\r\n\r\n"
+                .to_vec(),
         )
         .unwrap();
         assert_eq!(
