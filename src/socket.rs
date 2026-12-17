@@ -294,8 +294,10 @@ impl<T: Transport> WebSocket<T> {
     }
 
     /// Send a binary message and get its buffer back to fill the next one.
-    /// It comes back empty, capacity kept, whatever the outcome: a client
-    /// masks the payload in place, so the bytes are no longer what was sent.
+    /// It comes back empty, capacity kept: a client masks the payload in
+    /// place, so the bytes are no longer what was sent. The one exception is a
+    /// large payload whose write times out: the kernel may still be reading
+    /// it, so the runtime keeps it, and an unallocated `Vec` comes back.
     pub async fn send_binary(&mut self, data: Vec<u8>) -> (io::Result<()>, Vec<u8>) {
         let write = self.write.get_mut();
         let (result, mut data) = write.send_data(&self.shared, OpCode::Binary, data).await;
@@ -304,7 +306,7 @@ impl<T: Transport> WebSocket<T> {
     }
 
     /// [`send_binary`](Self::send_binary) for text: the `String` comes back
-    /// empty, capacity kept.
+    /// empty, capacity kept, with the same exception.
     pub async fn send_text(&mut self, text: String) -> (io::Result<()>, String) {
         let write = self.write.get_mut();
         let bytes = text.into_bytes();
@@ -655,11 +657,12 @@ impl<W: TransportWrite> WriteSide<W> {
                 let result = self.flush(shared).await;
                 (result, payload)
             }
-            // It comes back with the write.
+            // It comes back with the write, unless that timed out: then the
+            // runtime owns it until the kernel is done with it.
             Queued::Segment(segment) => {
                 self.queue_owed(shared);
                 let (result, payload) = self.write_out(Some(segment)).await;
-                let payload = payload.expect("the kept segment comes back");
+                let payload = payload.unwrap_or_default();
                 match result {
                     Ok(()) => (self.flush(shared).await, payload),
                     Err(e) => (Err(e), payload),
@@ -782,7 +785,7 @@ impl<W: TransportWrite> WriteSide<W> {
 
     /// Write every pending segment in one operation, within `write_timeout`.
     /// Emptied segments are kept for the next frames, except `keep`, the
-    /// caller's own buffer, handed back.
+    /// caller's own buffer, handed back unless the write timed out.
     async fn write_out(&mut self, keep: Option<usize>) -> (io::Result<()>, Option<Vec<u8>>) {
         if self.out.is_empty() {
             return (Ok(()), None);

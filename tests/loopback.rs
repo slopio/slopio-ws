@@ -726,6 +726,46 @@ fn a_peer_that_does_not_read_times_out() {
     });
 }
 
+/// The kernel may still read the payload of a write that timed out, so it
+/// cannot come back: the send must report that, not panic.
+#[test]
+fn a_timed_out_send_keeps_the_buffer_and_returns_an_error() {
+    slopio::main_thread_with::<Ring, _>(async {
+        let (mut accept, addr) = listener();
+        // Connect, then never read.
+        let peers = spawn(async move {
+            let mut peers = Vec::new();
+            for _ in 0..2 {
+                let peer = connect::<Ring>(addr, "localhost", "/", jam_config()).await;
+                peers.push(peer.unwrap().0);
+            }
+            peers
+        });
+        let mut stuck = Vec::new();
+        for _ in 0..2 {
+            let socket = accept.next().await.unwrap().unwrap();
+            let config = Config {
+                write_timeout: Duration::from_millis(300),
+                ..jam_config()
+            };
+            let upgrade = Upgrade::read(Plain::<Ring>::new(socket), config).await;
+            stuck.push(upgrade.unwrap().accept().await.unwrap());
+        }
+        let _peers = peers.await;
+
+        let (result, data) = stuck[0].send_binary(vec![1; JAM]).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(data.capacity(), 0);
+        let (result, text) = stuck[1].send_text("a".repeat(JAM)).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(text.capacity(), 0);
+
+        // Half a frame is out: the socket is spent, and says so.
+        let (result, _) = stuck[0].send_binary(vec![1; 8]).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    });
+}
+
 #[test]
 fn config_rejects_ping_slower_than_idle() {
     let config = quiet(Duration::from_secs(10), Some(Duration::from_secs(10)));
