@@ -7,8 +7,10 @@ use std::time::{Duration, SystemTime};
 
 use slopio::runtime::time::Sleep;
 
+use slopio::io_driver::operations::io_traits::IoBuf;
 use slopio::streams::Stream;
 
+use crate::broadcast::{SharedBytes, SharedFrame};
 use crate::control::ControlBuf;
 use crate::frame::{Decoder, MAX_CONTROL_PAYLOAD, MAX_HEADER_LEN, OpCode, ProtocolError};
 use crate::frame::{apply_mask, encode_header, valid_close_code};
@@ -76,7 +78,8 @@ pub struct Config {
     pub write_timeout: Duration,
     /// With [`split`](WebSocket::split), payload bytes sent to a peer that
     /// does not read them, until they are written to the socket; past this,
-    /// sends are refused. Default 4 MiB.
+    /// sends are refused, and a [`BroadcastSet`](crate::BroadcastSet) closes
+    /// the connection. Default 4 MiB.
     pub max_outbound_bytes: usize,
     /// Servers: when not empty, the upgrade is refused with 403 unless the
     /// request's `Origin` is one of these, compared case-insensitively, e.g.
@@ -575,6 +578,41 @@ enum Queued {
     Segment(usize),
 }
 
+/// Part of a write.
+enum Segment {
+    Owned(Vec<u8>),
+    /// A broadcast's whole frame, also in other connections' writes.
+    Shared(SharedBytes),
+}
+
+impl Segment {
+    /// A payload the caller lent, to hand back.
+    fn take(&mut self) -> Vec<u8> {
+        match self {
+            Self::Owned(bytes) => std::mem::take(bytes),
+            Self::Shared(_) => unreachable!("only owned segments are lent"),
+        }
+    }
+}
+
+// SAFETY: both variants are `IoBuf` themselves, and which one it is never
+// changes while it is lent to a write.
+unsafe impl IoBuf for Segment {
+    fn stable_ptr(&self) -> *const u8 {
+        match self {
+            Self::Owned(bytes) => bytes.stable_ptr(),
+            Self::Shared(bytes) => bytes.stable_ptr(),
+        }
+    }
+
+    fn bytes_init(&self) -> usize {
+        match self {
+            Self::Owned(bytes) => bytes.bytes_init(),
+            Self::Shared(bytes) => bytes.bytes_init(),
+        }
+    }
+}
+
 /// Everything writing needs: the transport's write half and the frames fed
 /// and not yet written.
 pub(crate) struct WriteSide<W: TransportWrite> {
@@ -586,7 +624,7 @@ pub(crate) struct WriteSide<W: TransportWrite> {
     /// Frames fed and not yet written, in order. Small frames and the
     /// headers of large ones are packed into inline segments; a large payload
     /// is a segment of its own, never copied.
-    out: Vec<Vec<u8>>,
+    out: Vec<Segment>,
     /// Whether the last segment of `out` is inline: small frames join it.
     inline_open: bool,
     /// Bytes in `out`.
@@ -630,6 +668,32 @@ impl<W: TransportWrite> WriteSide<W> {
             Message::Ping(payload) => self.queue_inline(OpCode::Ping, &payload),
             Message::Pong(payload) => self.queue_inline(OpCode::Pong, &payload),
             Message::Close(frame) => self.queue_close(shared, frame),
+        }
+        if self.out_bytes >= FLUSH_THRESHOLD {
+            self.write_out(None).await.0?;
+        }
+        Ok(())
+    }
+
+    /// `feed`, for a message other connections are sent too.
+    pub(crate) async fn feed_shared(
+        &mut self,
+        shared: &Shared,
+        frame: SharedFrame,
+    ) -> io::Result<()> {
+        self.ready_to_feed(shared)?;
+        if self.role == Role::Client {
+            // Masked with a key of its own, it can only be a copy.
+            drop(self.queue_data(frame.opcode(), frame.payload().to_vec()));
+        } else {
+            let whole = frame.whole();
+            self.out_bytes += whole.len();
+            if frame.payload().len() <= INLINE_PAYLOAD {
+                self.inline_segment().extend_from_slice(whole);
+            } else {
+                self.out.push(Segment::Shared(frame.into_bytes()));
+                self.inline_open = false;
+            }
         }
         if self.out_bytes >= FLUSH_THRESHOLD {
             self.write_out(None).await.0?;
@@ -757,7 +821,7 @@ impl<W: TransportWrite> WriteSide<W> {
             apply_mask(&mut payload, key, 0);
         }
         self.out_bytes += n + payload.len();
-        self.out.push(payload);
+        self.out.push(Segment::Owned(payload));
         // What follows cannot join a segment the caller owns.
         self.inline_open = false;
         Queued::Segment(self.out.len() - 1)
@@ -783,10 +847,14 @@ impl<W: TransportWrite> WriteSide<W> {
     /// the last one is not inline.
     fn inline_segment(&mut self) -> &mut Vec<u8> {
         if !self.inline_open {
-            self.out.push(self.spare.pop().unwrap_or_default());
+            let spare = self.spare.pop().unwrap_or_default();
+            self.out.push(Segment::Owned(spare));
             self.inline_open = true;
         }
-        self.out.last_mut().expect("just opened")
+        match self.out.last_mut() {
+            Some(Segment::Owned(segment)) => segment,
+            _ => unreachable!("the inline segment is last, and owned"),
+        }
     }
 
     /// Write every pending segment in one operation, within `write_timeout`.
@@ -797,7 +865,7 @@ impl<W: TransportWrite> WriteSide<W> {
             return (Ok(()), None);
         }
         if let Err(e) = self.ensure_intact() {
-            let kept = keep.map(|i| std::mem::take(&mut self.out[i]));
+            let kept = keep.map(|i| self.out[i].take());
             return (Err(e), kept);
         }
         let mut out = std::mem::take(&mut self.out);
@@ -825,9 +893,11 @@ impl<W: TransportWrite> WriteSide<W> {
             return (Err(error), None);
         };
         self.writing = false;
-        let kept = keep.map(|i| std::mem::take(&mut out[i]));
-        for mut segment in out.drain(..) {
-            if self.spare.len() < MAX_SPARES {
+        let kept = keep.map(|i| out[i].take());
+        for segment in out.drain(..) {
+            if let Segment::Owned(mut segment) = segment
+                && self.spare.len() < MAX_SPARES
+            {
                 segment.clear();
                 // A caller's large payload or a big batch is not worth
                 // holding on to for every connection.

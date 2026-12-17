@@ -12,6 +12,7 @@
 //! goes to a file, and its end about the connections at fault into the
 //! failure. `DST_TRACE=1` keeps the journal of a passing seed too.
 
+pub mod peer;
 pub mod ws;
 
 use std::cell::RefCell;

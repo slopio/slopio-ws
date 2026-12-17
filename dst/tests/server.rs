@@ -36,14 +36,14 @@ use std::time::Duration;
 use popple_ws::{
     CloseFrame, Config, HandshakeError, Message, Plain, SendError, Shutdown, Upgrade, WebSocket,
 };
+use popple_ws_dst::peer::{Peer, Seen, mask, message, response};
 use popple_ws_dst::ws::{self, Frame, frame_at, header, raw};
 use popple_ws_dst::{
     Profile, Rng, Slot, assert_explored, explore, judge, kind, leftovers, profile, ring, seeds,
     spread,
 };
 use slopio::deterministic_testing::{
-    AcceptEvent, Actor, ActorCx, Check, Dialogue, DialogueReport, FakeRingHandle, Fault, FdKind,
-    ReadReply, Scripted, WriteReply, mint,
+    AcceptEvent, Check, Dialogue, DialogueReport, FakeRingHandle, Fault, FdKind, Scripted, mint,
 };
 use slopio::io_driver::operations::sockets::SocketWrapper;
 use slopio::io_driver::operations::sockets::multi_accept::MultiAccept;
@@ -152,133 +152,12 @@ struct Plan {
     dozes: bool,
 }
 
-/// What the world saw of a connection, filled in as it goes.
-#[derive(Default)]
-struct Seen {
-    /// When the server was last given bytes, or had some taken.
-    moved: Duration,
-    /// Since when the write it has in hand is stuck.
-    stuck: Option<Duration>,
-    closed: Option<Duration>,
-}
-
 struct Client {
     fd: i32,
     plan: Rc<Plan>,
     report: Rc<RefCell<DialogueReport>>,
     seen: Rc<RefCell<Seen>>,
     end: Rc<Cell<Option<End>>>,
-}
-
-/// A dialogue that stops taking what the server writes after some bytes, for
-/// a while or for good, and goes on talking; it notes what it sees either way.
-struct Peer {
-    dialogue: Dialogue,
-    report: Rc<RefCell<DialogueReport>>,
-    seen: Rc<RefCell<Seen>>,
-    /// Bytes taken before it stops, and for how long.
-    deaf: Option<(usize, Option<Duration>)>,
-    taken: usize,
-}
-
-const HEARS_AGAIN: u64 = 100;
-
-impl Peer {
-    /// Whether the connection is still up: a dead one refuses writes at once.
-    fn alive(&self) -> bool {
-        let report = self.report.borrow();
-        report.fault.is_none() && report.failure.is_none()
-    }
-}
-
-impl Actor for Peer {
-    fn on_open(&mut self, cx: &mut ActorCx) {
-        self.dialogue.on_open(cx);
-    }
-
-    fn read(&mut self, max: usize, cx: &mut ActorCx) -> ReadReply {
-        let reply = self.dialogue.read(max, cx);
-        if let ReadReply::Data(_) = reply {
-            self.seen.borrow_mut().moved = cx.now();
-        }
-        reply
-    }
-
-    fn write(&mut self, bytes: &[u8], cx: &mut ActorCx) -> WriteReply {
-        let mut offered = bytes;
-        if let Some((after, lasts)) = self.deaf
-            && self.alive()
-        {
-            let room = after.saturating_sub(self.taken);
-            if room == 0 {
-                let mut seen = self.seen.borrow_mut();
-                if seen.stuck.is_none() {
-                    cx.note(|| format!("deaf for {lasts:?}"));
-                    seen.stuck = Some(cx.now());
-                    if let Some(lasts) = lasts {
-                        cx.timer(lasts, HEARS_AGAIN);
-                    }
-                }
-                return WriteReply::Pending;
-            }
-            offered = &bytes[..room.min(bytes.len())];
-        }
-        let reply = self.dialogue.write(offered, cx);
-        let mut seen = self.seen.borrow_mut();
-        match reply {
-            WriteReply::Accepted(n) | WriteReply::AcceptedAfter(n, _) => {
-                self.taken += n;
-                seen.moved = cx.now();
-                seen.stuck = None;
-            }
-            WriteReply::Pending => {
-                seen.stuck.get_or_insert(cx.now());
-            }
-            WriteReply::Error(_) => seen.stuck = None,
-        }
-        reply
-    }
-
-    fn on_closed(&mut self, cx: &mut ActorCx) {
-        self.seen.borrow_mut().closed = Some(cx.now());
-        self.dialogue.on_closed(cx);
-    }
-
-    fn on_timer(&mut self, tag: u64, cx: &mut ActorCx) {
-        match tag {
-            HEARS_AGAIN => self.deaf = None,
-            _ => self.dialogue.on_timer(tag, cx),
-        }
-    }
-}
-
-/// A length, often one where the framing or the batching changes.
-fn length(rng: &mut Rng) -> usize {
-    const EDGES: [usize; 12] = [
-        0, 1, 125, 126, 127, 4095, 4096, 4097, 16_384, 16_385, 65_535, 65_536,
-    ];
-    match rng.between(0, 5) {
-        0 => EDGES[rng.upto((0, EDGES.len() - 1))],
-        1 => rng.upto((0, 20_000)),
-        _ => rng.upto((0, 300)),
-    }
-}
-
-/// A message no other could be taken for.
-fn message(rng: &mut Rng) -> (u8, Vec<u8>) {
-    let len = length(rng);
-    if rng.one_in(2) {
-        return (ws::BINARY, (0..len).map(|_| rng.next_u64() as u8).collect());
-    }
-    let mut text = String::new();
-    while text.len() < len {
-        text.push(['a', 'z', '0', 'é', '漢', '🦀'][rng.upto((0, 5))]);
-    }
-    (ws::TEXT, text.into_bytes())
-}
-
-fn mask(rng: &mut Rng) -> Option<[u8; 4]> {
-    Some((rng.next_u64() as u32).to_be_bytes())
 }
 
 /// A round's frames: `messages` fragmented anywhere, `pings` between them and
@@ -352,15 +231,6 @@ fn closes(want: Option<u16>, closed: Rc<Cell<bool>>) -> impl FnMut(&[u8]) -> Che
             }
         }
         Check::More
-    }
-}
-
-fn response(got: &[u8]) -> Check {
-    let n = got.len().min(ws::RESPONSE.len());
-    match got[..n] == ws::RESPONSE[..n] {
-        false => Check::Fail(String::from_utf8_lossy(got).into_owned()),
-        true if n < ws::RESPONSE.len() => Check::More,
-        true => Check::Pass(n),
     }
 }
 
@@ -565,14 +435,7 @@ fn client(rng: &mut Rng, profile: &Profile, stopped: bool) -> (Plan, Peer) {
         pings: plan_pings,
         dozes: deaf.is_some() && leave != Leave::Deaf,
     };
-    let peer = Peer {
-        dialogue,
-        report,
-        seen: Rc::default(),
-        deaf,
-        taken: 0,
-    };
-    (plan, peer)
+    (plan, Peer::new(dialogue, report, deaf))
 }
 
 /// The program under test: upgrade, echo, and see the connection to its end.

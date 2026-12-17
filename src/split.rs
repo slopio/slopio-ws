@@ -11,6 +11,7 @@ use slopio::runtime::select::{SelectResult5, select5};
 use slopio::runtime::time::Sleep;
 use slopio::spawn;
 
+use crate::broadcast::SharedFrame;
 use crate::control::ControlBuf;
 use crate::message::{CloseFrame, Message};
 use crate::shutdown::Shutdown;
@@ -33,17 +34,20 @@ pub struct WsSender {
 
 /// What the two handles and the connection task share: the only allocation
 /// `split` makes besides the task itself.
-struct Shared {
-    /// Nothing more can be sent: a close frame went either way, or the
-    /// connection failed. Set as soon as that is known, though the connection
-    /// may take a while longer to end.
+pub(crate) struct Shared {
+    /// Nothing more can be sent: a close frame went either way, the sender is
+    /// gone, or the connection failed. Set as soon as that is known, though
+    /// the connection may take a while longer to end.
     done: Cell<bool>,
     /// The connection task is over.
     ended: Cell<bool>,
     sender_gone: Cell<bool>,
     receiver_gone: Cell<bool>,
+    /// A broadcast found no room: the receiver has its last word, and the
+    /// connection task only has to say goodbye.
+    too_slow: Cell<bool>,
 
-    outbound: RefCell<VecDeque<Message>>,
+    outbound: RefCell<VecDeque<Outgoing>>,
     /// Payload bytes sent by the program and not yet written to the socket,
     /// whether still in `outbound` or in the write under way.
     queued: Cell<usize>,
@@ -56,6 +60,29 @@ struct Shared {
     /// `inbound`.
     task: Cell<Option<Waker>>,
     receivers: RefCell<Waiting>,
+}
+
+/// What waits to be written.
+enum Outgoing {
+    Own(Message),
+    Broadcast(SharedFrame),
+}
+
+impl Outgoing {
+    fn payload_len(&self) -> usize {
+        match self {
+            Self::Own(message) => message.payload_len(),
+            Self::Broadcast(frame) => frame.payload().len(),
+        }
+    }
+}
+
+/// What the connection task is told about `outbound`.
+enum Outbound {
+    Ready,
+    /// The sender is gone, and all it sent was taken.
+    Over,
+    TooSlow,
 }
 
 impl Shared {
@@ -71,6 +98,57 @@ impl Shared {
             .set(Some(parked.unwrap_or_else(|| cx.waker().clone())));
     }
 
+    /// Whether the budget has room for `len` more payload bytes.
+    fn has_room(&self, len: usize) -> bool {
+        self.queued.get() + len <= self.budget
+    }
+
+    /// Whether the queue may grow by one. Empty messages take memory too:
+    /// their number is bounded with the budget.
+    fn has_slot(&self) -> bool {
+        let slots = (self.outbound.borrow().len() + 1) * size_of::<Outgoing>();
+        slots <= self.budget.max(MIN_SLOTS)
+    }
+
+    fn push(&self, outgoing: Outgoing) {
+        self.queued.set(self.queued.get() + outgoing.payload_len());
+        self.outbound.borrow_mut().push_back(outgoing);
+        self.wake_task();
+    }
+
+    /// Queue a broadcast; `false` if it goes nowhere, the connection being
+    /// over, or too slow and closed for it.
+    pub(crate) fn broadcast(&self, frame: &SharedFrame) -> bool {
+        if self.done.get() {
+            return false;
+        }
+        // With nothing waiting, any size goes: it is not the peer's doing.
+        let fits = self.queued.get() == 0 || self.has_room(frame.payload().len());
+        if !fits || !self.has_slot() {
+            self.cut();
+            return false;
+        }
+        self.push(Outgoing::Broadcast(frame.clone()));
+        true
+    }
+
+    /// Give up on a peer that is too slow, and tell the receiver now: the
+    /// goodbye may take until `write_timeout`.
+    fn cut(&self) {
+        self.done.set(true);
+        self.too_slow.set(true);
+        self.discard();
+        if !self.receiver_gone.get() {
+            // Past `inbound_capacity`, by one.
+            self.inbound.borrow_mut().push_back(Err(io::Error::new(
+                io::ErrorKind::QuotaExceeded,
+                "too slow for the broadcasts",
+            )));
+            self.wake_receivers();
+        }
+        self.wake_task();
+    }
+
     fn wake_receivers(&self) {
         let waiting = std::mem::take(&mut *self.receivers.borrow_mut());
         waiting
@@ -80,23 +158,31 @@ impl Shared {
             .for_each(Waker::wake);
     }
 
-    /// Ready once there is something to send (`true`), or once there never
-    /// will be (`false`).
-    fn poll_outbound(&self, cx: &Context<'_>) -> Poll<bool> {
+    /// Ready once there is something to send, or once there never will be.
+    fn poll_outbound(&self, cx: &Context<'_>) -> Poll<Outbound> {
+        if self.too_slow.get() {
+            return Poll::Ready(Outbound::TooSlow);
+        }
         if !self.outbound.borrow().is_empty() {
-            return Poll::Ready(true);
+            return Poll::Ready(Outbound::Ready);
         }
         if self.sender_gone.get() {
-            return Poll::Ready(false);
+            return Poll::Ready(Outbound::Over);
         }
         self.park_task(cx);
         Poll::Pending
     }
 
     /// Hand `item` to the receiver, once it has room. `false` if it is gone.
+    /// Nothing follows the error of a connection that was too slow.
     async fn deliver(&self, item: io::Result<Message>) -> bool {
         let mut item = Some(item);
         poll_fn(|cx| {
+            // Checked first: a receiver that left on that error must not cut
+            // the goodbye short.
+            if self.too_slow.get() {
+                return Poll::Ready(true);
+            }
             if self.receiver_gone.get() {
                 return Poll::Ready(false);
             }
@@ -143,7 +229,7 @@ impl Shared {
     /// Drop what is queued: it can no longer be sent.
     fn discard(&self) {
         let dropped = std::mem::take(&mut *self.outbound.borrow_mut());
-        self.release(dropped.iter().map(Message::payload_len).sum());
+        self.release(dropped.iter().map(Outgoing::payload_len).sum());
     }
 }
 
@@ -215,20 +301,13 @@ impl WsSender {
         if shared.done.get() {
             return Err(SendError::Closed(message));
         }
-        let queued = shared.queued.get() + message.payload_len();
-        let mut outbound = shared.outbound.borrow_mut();
-        // Empty messages take memory too: their number is bounded with it.
-        let slots = (outbound.len() + 1) * size_of::<Message>();
         if let Message::Close(_) = message {
             // Small, and the last: a full queue is no reason to refuse it.
             shared.done.set(true);
-        } else if queued > shared.budget || slots > shared.budget.max(MIN_SLOTS) {
+        } else if !shared.has_room(message.payload_len()) || !shared.has_slot() {
             return Err(SendError::Full(message));
         }
-        shared.queued.set(queued);
-        outbound.push_back(message);
-        drop(outbound);
-        shared.wake_task();
+        shared.push(Outgoing::Own(message));
         Ok(())
     }
 
@@ -243,10 +322,16 @@ impl WsSender {
     pub fn queued_bytes(&self) -> usize {
         self.shared.queued.get()
     }
+
+    pub(crate) fn shared(&self) -> &Rc<Shared> {
+        &self.shared
+    }
 }
 
 impl Drop for WsSender {
     fn drop(&mut self) {
+        // A set it is in still has a way to the queue: no more broadcasts.
+        self.shared.done.set(true);
         self.shared.sender_gone.set(true);
         self.shared.wake_task();
     }
@@ -254,7 +339,10 @@ impl Drop for WsSender {
 
 /// Incoming messages, delivered by the connection task. Pings are already
 /// answered by the time they show up here. Yields `None` after the close
-/// handshake, or after the error that ended the connection.
+/// handshake, or after the error that ended the connection. A `QuotaExceeded`
+/// error is a [`BroadcastSet`](crate::BroadcastSet) giving up on a peer that is
+/// too slow: there is nothing more to receive, and the connection closes by
+/// itself.
 pub struct WsReceiver {
     shared: Rc<Shared>,
 }
@@ -289,6 +377,7 @@ impl<T: Transport + 'static> WebSocket<T> {
             ended: Cell::new(false),
             sender_gone: Cell::new(false),
             receiver_gone: Cell::new(false),
+            too_slow: Cell::new(false),
             outbound: RefCell::default(),
             queued: Cell::new(0),
             budget: self.config().max_outbound_bytes,
@@ -338,11 +427,14 @@ async fn pump<T: Transport>(ws: &mut WebSocket<T>, shared: &Shared) -> io::Resul
         let batch = shared.outbound.borrow().len();
         let mut fed = 0;
         for _ in 0..batch {
-            let Some(message) = shared.outbound.borrow_mut().pop_front() else {
+            let Some(outgoing) = shared.outbound.borrow_mut().pop_front() else {
                 break;
             };
-            fed += message.payload_len();
-            writer.feed(state, message).await?;
+            fed += outgoing.payload_len();
+            match outgoing {
+                Outgoing::Own(message) => writer.feed(state, message).await?,
+                Outgoing::Broadcast(frame) => writer.feed_shared(state, frame).await?,
+            }
             // Nothing may follow our close frame.
             if state.close_sent() {
                 shared.discard();
@@ -425,10 +517,19 @@ async fn pump<T: Transport>(ws: &mut WebSocket<T>, shared: &Shared) -> io::Resul
                 finish(writing.as_mut()).await;
                 return write.borrow_mut().flush(state).await;
             }
-            SelectResult5::Second(true) => writing.set(Some(run(false, None))),
-            SelectResult5::Second(false) => {
+            SelectResult5::Second(Outbound::Ready) => writing.set(Some(run(false, None))),
+            SelectResult5::Second(Outbound::Over) => {
                 outbound_open = false;
                 close_next.get_or_insert(None);
+            }
+            SelectResult5::Second(Outbound::TooSlow) => {
+                // Any write under way is done. As at any close, the peer has
+                // `close_timeout` to answer.
+                outbound_open = false;
+                close_next = Some(Some(CloseFrame {
+                    code: 1013,
+                    reason: "too slow".to_owned(),
+                }));
             }
             SelectResult5::Third(result) => {
                 writing.set(None);

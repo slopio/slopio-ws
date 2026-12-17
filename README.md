@@ -85,6 +85,35 @@ stay under `idle_timeout`. Driving the socket yourself, send your own pings
 (`ws.idle_for()` tells how long it has been quiet), and call `flush` after
 reading: pongs and the close reply only go out then.
 
+## Broadcasting
+
+A `BroadcastSet` sends the same message to many split connections of one
+thread, storing it once. Make one per chat room, feed or topic.
+
+```rust
+let room = BroadcastSet::new();      // cheap to clone: hand one to each handler
+
+// in a connection's handler
+let (tx, rx) = ws.split(32);
+let member = room.join(&tx);         // in the room until it drops, or the socket dies
+while let Some(message) = rx.recv().await { /* ... */ }
+
+// anywhere on this thread
+let reached = room.send_text("hi");  // never waits
+```
+
+A member gets everything sent while it is in the room, in order, or is closed:
+one with no room left under its `max_outbound_bytes` loses what it had queued,
+its `rx` returns a `QuotaExceeded` error at once, and its peer is sent a close
+with 1013 ("try again later") if it still reads. A page should reconnect on
+1013, and on 1006, which it sees when the close could not get through.
+
+- Nothing is written before the sender next waits: a loop that broadcasts more
+  than `max_outbound_bytes` without an `await` closes every member.
+- With one worker per core, a set reaches the connections of its own core
+  only. A room that spans cores needs a set on each, and its messages passed
+  between them.
+
 ## Configuration
 
 The defaults suit a server facing untrusted peers. Every size limit is also
@@ -122,8 +151,10 @@ autobahn/run.sh client     # our client against Autobahn
 
 `dst/` runs the server on slopio's simulated kernel and virtual time, against
 clients that stall, vanish, reset or break the protocol, all drawn from a seed.
-A failure prints its seed; `DST_SEED=<n>` replays it exactly, and
-`DST_SEEDS=<a>..<b>` explores others. Plain TCP and the server side only.
+In a second simulation they share a `BroadcastSet`, which is held to a model of
+who each broadcast must reach. A failure prints its seed; `DST_SEED=<n>`
+replays it exactly, and `DST_SEEDS=<a>..<b>` explores others. Plain TCP and the
+server side only.
 
 `run.sh` uses a native `wstest` (`$WSTEST`, `~/.local/autobahn/pypy/bin/wstest`
 or `PATH`), else the docker/podman image, which is amd64 only. Latest results,
