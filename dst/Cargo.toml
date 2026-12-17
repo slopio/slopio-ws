@@ -1,14 +1,14 @@
 [package]
-name = "popple-ws-dst"
+name = "slopio-ws-dst"
 version = "0.0.0"
 publish = false
 edition = "2024"
 
 # A crate of its own: slopio's `simulation` feature would otherwise reach
-# popple-ws's examples, and slow the benchmarks they run.
+# slopio-ws's examples, and slow the benchmarks they run.
 [dependencies]
 libc = "0.2"
 slopio = { version = "0.1", features = ["simulation"] }
 
 [dev-dependencies]
-popple-ws = { path = ".." }
+slopio-ws = { path = ".." }

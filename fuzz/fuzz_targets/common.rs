@@ -10,9 +10,9 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use popple_ws::{Transport, TransportRead, TransportWrite};
-use popple_ws::frame::{Decoder, ProtocolError};
-use popple_ws::Message;
+use slopio_ws::{Transport, TransportRead, TransportWrite};
+use slopio_ws::frame::{Decoder, ProtocolError};
+use slopio_ws::Message;
 use slopio::net::IoBuf;
 
 /// Delivers `incoming` chunk by chunk then ends; records every write in

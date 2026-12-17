@@ -15,10 +15,10 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use popple_ws::{Config, Message, Transport, WebSocket, connect, connect_tls};
 use slopio::spawn;
 use slopio::streams::StreamExt;
 use slopio_tls::{ServerName, client_config_dangerous_no_verification};
+use slopio_ws::{Config, Message, Transport, WebSocket, connect, connect_tls};
 
 slopio::define_buf_ring!(Ring, bgid = 1, buffer_size = 16384, ring_size = 4096);
 
@@ -208,11 +208,11 @@ async fn drive<T: Transport>(
 // Lives only between opening a connection and spawning its task.
 #[allow(clippy::large_enum_variant)]
 enum Conn {
-    Plain(WebSocket<popple_ws::Plain<Ring>>),
-    Tls(WebSocket<popple_ws::Tls<Ring, rustls::client::ClientConnectionData>>),
+    Plain(WebSocket<slopio_ws::Plain<Ring>>),
+    Tls(WebSocket<slopio_ws::Tls<Ring, rustls::client::ClientConnectionData>>),
 }
 
-async fn open(args: &Args) -> Result<Conn, popple_ws::HandshakeError> {
+async fn open(args: &Args) -> Result<Conn, slopio_ws::HandshakeError> {
     if args.tls {
         let tls = client_config_dangerous_no_verification(None).expect("client config");
         let name = ServerName::try_from("localhost").unwrap();

@@ -33,15 +33,6 @@ use std::io;
 use std::rc::Rc;
 use std::time::Duration;
 
-use popple_ws::{
-    CloseFrame, Config, HandshakeError, Message, Plain, SendError, Shutdown, Upgrade, WebSocket,
-};
-use popple_ws_dst::peer::{Peer, Seen, mask, message, response};
-use popple_ws_dst::ws::{self, Frame, frame_at, header, raw};
-use popple_ws_dst::{
-    Profile, Rng, Slot, assert_explored, explore, judge, kind, leftovers, profile, ring, seeds,
-    spread,
-};
 use slopio::deterministic_testing::{
     AcceptEvent, Check, Dialogue, DialogueReport, FakeRingHandle, Fault, FdKind, Scripted, mint,
 };
@@ -51,6 +42,15 @@ use slopio::runtime::select::{SelectResult, select};
 use slopio::runtime::time::Sleep;
 use slopio::runtime::{RuntimeInner, spawn};
 use slopio::streams::StreamExt;
+use slopio_ws::{
+    CloseFrame, Config, HandshakeError, Message, Plain, SendError, Shutdown, Upgrade, WebSocket,
+};
+use slopio_ws_dst::peer::{Peer, Seen, mask, message, response};
+use slopio_ws_dst::ws::{self, Frame, frame_at, header, raw};
+use slopio_ws_dst::{
+    Profile, Rng, Slot, assert_explored, explore, judge, kind, leftovers, profile, ring, seeds,
+    spread,
+};
 
 // Small buffers, so a frame spans many completions, and few enough of them
 // that the clients of one run can drain the ring.

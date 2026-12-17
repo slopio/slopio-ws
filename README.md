@@ -1,4 +1,4 @@
-# popple-ws
+# slopio-ws
 
 WebSocket ([RFC 6455](https://www.rfc-editor.org/rfc/rfc6455)) for the
 [`slopio`](https://crates.io/crates/slopio) io_uring runtime, over plain
@@ -21,7 +21,7 @@ TCP or TLS offloaded to the kernel by
 ## Server
 
 ```rust
-use popple_ws::{Config, Message, Plain, Upgrade};
+use slopio_ws::{Config, Message, Plain, Upgrade};
 use slopio::net::MultiAccept;
 use slopio::streams::StreamExt;
 
@@ -60,8 +60,8 @@ let upgrade = Upgrade::read(Tls::new(ktls.into_messages::<Ring>()), Config::defa
 ## Client
 
 ```rust
-let (mut ws, _response) = popple_ws::connect::<Ring>(addr, "example.com", "/chat", Config::default()).await?;
-// or: popple_ws::connect_tls::<Ring>(addr, server_name, tls_client_config, "/chat", config)
+let (mut ws, _response) = slopio_ws::connect::<Ring>(addr, "example.com", "/chat", Config::default()).await?;
+// or: slopio_ws::connect_tls::<Ring>(addr, server_name, tls_client_config, "/chat", config)
 ws.send(Message::text("hello")).await?;
 ```
 
@@ -174,3 +174,7 @@ goes out.
 Experimental, like the runtime it builds on: Linux only, kernel 6.1 or later,
 and `modprobe tls` for kTLS. Not supported yet: permessage-deflate, and a
 configurable receive queue for TLS connections (fixed by slopio-tls).
+
+## License
+
+MIT

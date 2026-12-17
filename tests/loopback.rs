@@ -2,10 +2,6 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use popple_ws::{
-    CloseFrame, Config, HandshakeError, Message, Plain, SendError, Shutdown, Tls, Transport,
-    TransportRead, TransportWrite, Upgrade, WebSocket, connect, connect_tls,
-};
 use rcgen::{CertificateParams, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use slopio::net::{BufRingSpec, MultiAccept};
@@ -14,6 +10,10 @@ use slopio::spawn;
 use slopio::streams::StreamExt;
 use slopio_tls::{
     ServerName, ServerSettings, client_config_dangerous_no_verification, server_config,
+};
+use slopio_ws::{
+    CloseFrame, Config, HandshakeError, Message, Plain, SendError, Shutdown, Tls, Transport,
+    TransportRead, TransportWrite, Upgrade, WebSocket, connect, connect_tls,
 };
 
 // Small buffers, so large messages span many recv completions.
@@ -252,7 +252,7 @@ fn ring_buffer_released_before_message_is_returned() {
             let response = format!(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
                  Connection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
-                popple_ws::handshake::accept_key(key)
+                slopio_ws::handshake::accept_key(key)
             );
             transport.send(response.into_bytes()).await.0.unwrap();
             // Apart from the response, so the frames are not upgrade leftover.
@@ -299,7 +299,7 @@ async fn bare_upgrade(
     let response = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
          Connection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n{extra}\r\n",
-        popple_ws::handshake::accept_key(key)
+        slopio_ws::handshake::accept_key(key)
     );
     transport.send(response.into_bytes()).await.0.unwrap();
     (transport_rx, transport)

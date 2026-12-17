@@ -3,8 +3,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use popple_ws::Message;
-use popple_ws::frame::Decoder;
+use slopio_ws::Message;
+use slopio_ws::frame::Decoder;
 
 fuzz_target!(|data: &[u8]| {
     let [flags, stride, rest @ ..] = data else { return };

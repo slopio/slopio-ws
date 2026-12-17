@@ -2,10 +2,6 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use popple_ws::{
-    BroadcastSet, CloseFrame, Config, Message, Plain, SendError, Tls, Transport, Upgrade,
-    WebSocket, WsReceiver, WsSender, connect, connect_tls,
-};
 use rcgen::{CertificateParams, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use slopio::net::MultiAccept;
@@ -14,6 +10,10 @@ use slopio::spawn;
 use slopio::streams::StreamExt;
 use slopio_tls::{
     ServerName, ServerSettings, client_config_dangerous_no_verification, server_config,
+};
+use slopio_ws::{
+    BroadcastSet, CloseFrame, Config, Message, Plain, SendError, Tls, Transport, Upgrade,
+    WebSocket, WsReceiver, WsSender, connect, connect_tls,
 };
 
 slopio::define_buf_ring!(Ring, bgid = 1, buffer_size = 4096, ring_size = 256);

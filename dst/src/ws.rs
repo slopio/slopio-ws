@@ -1,5 +1,5 @@
 //! WebSocket frames as the peer writes and reads them. Written from RFC 6455
-//! and sharing nothing with popple-ws, so a framing bug there cannot hide
+//! and sharing nothing with slopio-ws, so a framing bug there cannot hide
 //! behind the same bug here.
 
 pub const CONTINUATION: u8 = 0x0;

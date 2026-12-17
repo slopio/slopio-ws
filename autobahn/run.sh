@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the Autobahn conformance suite against popple-ws.
+# Run the Autobahn conformance suite against slopio-ws.
 #
 #   autobahn/run.sh server   # Autobahn plays client against examples/echo_server
 #   autobahn/run.sh client   # examples/autobahn_client plays Autobahn's cases

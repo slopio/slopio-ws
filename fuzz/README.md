@@ -1,7 +1,7 @@
 # Fuzzing
 
 The runtime turns a panic in a worker into an abort: one panic a peer can
-reach takes down every connection. These targets feed popple-ws what a peer
+reach takes down every connection. These targets feed slopio-ws what a peer
 controls, and check more than the absence of a panic.
 
 | Target | Input | Checks |

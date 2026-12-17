@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# Reference echo servers on tokio, for bench/run.sh to compare popple-ws
-# against. A crate of its own, so none of this reaches popple-ws.
+# Reference echo servers on tokio, for bench/run.sh to compare slopio-ws
+# against. A crate of its own, so none of this reaches slopio-ws.
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros"] }
 tokio-tungstenite = "0.30"

@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use popple_ws::handshake::fuzz;
+use slopio_ws::handshake::fuzz;
 
 #[path = "common.rs"]
 mod common;

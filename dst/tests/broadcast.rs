@@ -25,16 +25,6 @@ use std::io;
 use std::rc::Rc;
 use std::time::Duration;
 
-use popple_ws::{
-    BroadcastSet, CloseFrame, Config, HandshakeError, Membership, Message, Plain, SendError,
-    Shutdown, Upgrade, WsSender,
-};
-use popple_ws_dst::peer::{Peer, Seen, mask, message, response};
-use popple_ws_dst::ws::{self, frame_at, raw};
-use popple_ws_dst::{
-    Profile, Rng, Slot, assert_explored, explore, judge, kind, leftovers, profile, ring, seeds,
-    spread,
-};
 use slopio::deterministic_testing::{
     AcceptEvent, Check, Dialogue, DialogueReport, FakeRingHandle, Fault, FdKind, Scripted, mint,
 };
@@ -43,6 +33,16 @@ use slopio::io_driver::operations::sockets::multi_accept::MultiAccept;
 use slopio::runtime::time::Sleep;
 use slopio::runtime::{RuntimeInner, spawn};
 use slopio::streams::StreamExt;
+use slopio_ws::{
+    BroadcastSet, CloseFrame, Config, HandshakeError, Membership, Message, Plain, SendError,
+    Shutdown, Upgrade, WsSender,
+};
+use slopio_ws_dst::peer::{Peer, Seen, mask, message, response};
+use slopio_ws_dst::ws::{self, frame_at, raw};
+use slopio_ws_dst::{
+    Profile, Rng, Slot, assert_explored, explore, judge, kind, leftovers, profile, ring, seeds,
+    spread,
+};
 
 slopio::define_buf_ring!(
     RoomRing,

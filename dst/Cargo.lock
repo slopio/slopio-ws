@@ -208,25 +208,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "popple-ws"
-version = "0.1.0"
-dependencies = [
- "aws-lc-rs",
- "rustls",
- "slopio",
- "slopio-tls",
-]
-
-[[package]]
-name = "popple-ws-dst"
-version = "0.0.0"
-dependencies = [
- "libc",
- "popple-ws",
- "slopio",
-]
-
-[[package]]
 name = "ppv-lite86"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -393,6 +374,25 @@ dependencies = [
  "rustls",
  "slopio",
  "zeroize",
+]
+
+[[package]]
+name = "slopio-ws"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "rustls",
+ "slopio",
+ "slopio-tls",
+]
+
+[[package]]
+name = "slopio-ws-dst"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "slopio",
+ "slopio-ws",
 ]
 
 [[package]]

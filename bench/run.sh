@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Load-test popple-ws against tokio-tungstenite and fastwebsockets under the
+# Load-test slopio-ws against tokio-tungstenite and fastwebsockets under the
 # same client, examples/bench_client, and print a markdown table.
 #
 #   bench/run.sh                 # every server, plain and TLS, every case
-#   IMPLS=popple TLS=plain bench/run.sh
+#   IMPLS=slopio TLS=plain bench/run.sh
 #
 # Server and client are pinned to disjoint cores (SERVER_CPUS, CLIENT_CPUS).
 # Beside throughput and latency, the server's CPU time over the measured
@@ -15,7 +15,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 SERVER_CPUS=${SERVER_CPUS:-0-3}
 CLIENT_CPUS=${CLIENT_CPUS:-4-9}
-IMPLS=${IMPLS:-popple tungstenite fastwebsockets}
+IMPLS=${IMPLS:-slopio tungstenite fastwebsockets}
 TLS=${TLS:-plain tls}
 SECS=${SECS:-5}
 WARMUP=${WARMUP:-3}
@@ -41,7 +41,7 @@ server() {
     local flag=""
     [ "$tls" = tls ] && flag=--tls
     case "$impl" in
-    popple) exec taskset -c "$SERVER_CPUS" ./target/release/examples/bench_server --port $PORT $flag ;;
+    slopio) exec taskset -c "$SERVER_CPUS" ./target/release/examples/bench_server --port $PORT $flag ;;
     *) exec taskset -c "$SERVER_CPUS" ./bench/tokio-echo/target/release/tokio-echo --impl "$impl" --port $PORT $flag ;;
     esac
 }

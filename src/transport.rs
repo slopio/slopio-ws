@@ -156,7 +156,7 @@ fn completion_to_io(e: CompletionError) -> io::Error {
 }
 
 /// TLS 1.3 through kTLS: records are decrypted by the kernel straight into
-/// the ring buffers. popple-tls handles alerts on the read half and key
+/// the ring buffers. slopio-tls handles alerts on the read half and key
 /// updates on the write half, including those the peer asks for. `D` is
 /// `ServerConnectionData` on accepted connections and `ClientConnectionData`
 /// on dialed ones.

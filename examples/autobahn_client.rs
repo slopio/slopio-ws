@@ -6,13 +6,13 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use popple_ws::{Config, Message, Plain, WebSocket, connect};
 use slopio::runtime::time::Sleep;
 use slopio::streams::StreamExt;
+use slopio_ws::{Config, Message, Plain, WebSocket, connect};
 
 slopio::define_buf_ring!(Ring, bgid = 1, buffer_size = 16384, ring_size = 1024);
 
-const AGENT: &str = "popple-ws";
+const AGENT: &str = "slopio-ws";
 const HOST: &str = "127.0.0.1:9002";
 
 async fn open(path: &str) -> io::Result<WebSocket<Plain<Ring>>> {

@@ -1,6 +1,6 @@
 {
   "outdir": "./reports/server",
-  "servers": [{ "agent": "popple-ws", "url": "ws://127.0.0.1:9001" }],
+  "servers": [{ "agent": "slopio-ws", "url": "ws://127.0.0.1:9001" }],
   "cases": ["*"],
   "exclude-cases": ["12.*", "13.*"],
   "exclude-agent-cases": {}

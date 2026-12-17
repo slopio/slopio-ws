@@ -9,13 +9,13 @@
 
 use std::time::Duration;
 
-use popple_ws::{Config, Message, Plain, Shutdown, Tls, Transport, Upgrade};
 use rcgen::{CertificateParams, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use slopio::net::MultiAccept;
 use slopio::spawn;
 use slopio::streams::StreamExt;
 use slopio_tls::{ServerSettings, server_config};
+use slopio_ws::{Config, Message, Plain, Shutdown, Tls, Transport, Upgrade};
 
 slopio::define_buf_ring!(Ring, bgid = 1, buffer_size = 16384, ring_size = 1024);
 

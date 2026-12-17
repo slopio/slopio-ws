@@ -6,8 +6,8 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use popple_ws::frame::Decoder;
-use popple_ws::{CloseFrame, Config, Message, Role, WebSocket};
+use slopio_ws::frame::Decoder;
+use slopio_ws::{CloseFrame, Config, Message, Role, WebSocket};
 
 #[path = "common.rs"]
 mod common;
@@ -148,7 +148,7 @@ trait NextMessage {
     fn next_message(&mut self) -> impl Future<Output = Option<std::io::Result<Message>>>;
 }
 
-impl<T: popple_ws::Transport> NextMessage for WebSocket<T> {
+impl<T: slopio_ws::Transport> NextMessage for WebSocket<T> {
     fn next_message(&mut self) -> impl Future<Output = Option<std::io::Result<Message>>> {
         slopio::streams::StreamExt::next(self)
     }

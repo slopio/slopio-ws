@@ -1,11 +1,11 @@
 //! Talk to a public echo server over the real network, with the server's
-//! certificate verified against Mozilla's roots: popple-ws against someone
+//! certificate verified against Mozilla's roots: slopio-ws against someone
 //! else's WebSocket and TLS stacks.
 //!
 //!   cargo run --example public_echo                          # wss://echo.websocket.org
 //!   cargo run --example public_echo -- wss://ws.ifelse.io
 //!
-//! TLS is 1.3 only, as popple-tls is: a server that stops at TLS 1.2, such
+//! TLS is 1.3 only, as slopio-tls is: a server that stops at TLS 1.2, such
 //! as wss://ws.postman-echo.com/raw, closes the handshake.
 //! Sends text, UTF-8 text, binary, 64 KiB, a ping, then closes, and checks
 //! every echo. Messages that are not the awaited echo, such as a greeting,
@@ -14,10 +14,10 @@
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-use popple_ws::{CloseFrame, Config, Message, Transport, WebSocket, connect, connect_tls};
 use slopio::runtime::time::timeout;
 use slopio::streams::StreamExt;
 use slopio_tls::{ClientSettings, ServerName, client_config};
+use slopio_ws::{CloseFrame, Config, Message, Transport, WebSocket, connect, connect_tls};
 
 slopio::define_buf_ring!(Ring, bgid = 1, buffer_size = 16384, ring_size = 256);
 
@@ -120,7 +120,7 @@ fn summary(message: &Message) -> String {
 async fn exercise<T: Transport>(mut ws: WebSocket<T>) -> bool {
     let big: Vec<u8> = (0..64 << 10).map(|i: u32| (i * 7) as u8).collect();
     let mut ok = true;
-    ok &= echo(&mut ws, "text", Message::text("hello from popple-ws")).await;
+    ok &= echo(&mut ws, "text", Message::text("hello from slopio-ws")).await;
     ok &= echo(&mut ws, "UTF-8 text", Message::text("héllo wörld ✓ 🦀")).await;
     ok &= echo(&mut ws, "binary", Message::binary(vec![0, 1, 2, 254, 255])).await;
     ok &= echo(&mut ws, "binary, 64 KiB", Message::Binary(big)).await;

@@ -1,4 +1,4 @@
-//! Reference echo servers on tokio, for comparing popple-ws's bench_server
+//! Reference echo servers on tokio, for comparing slopio-ws's bench_server
 //! under the same load. Multi-threaded, one worker per core the process may
 //! run on; TLS through tokio-rustls, in userspace.
 //!

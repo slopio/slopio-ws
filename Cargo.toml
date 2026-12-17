@@ -1,7 +1,17 @@
 [package]
-name = "popple-ws"
+name = "slopio-ws"
 version = "0.1.0"
 edition = "2024"
+description = "WebSocket (RFC 6455) for the slopio io_uring runtime, over plain TCP or kernel TLS (kTLS)"
+license = "MIT"
+repository = "https://github.com/slopio/slopio-ws"
+readme = "README.md"
+keywords = ["websocket", "io-uring", "ktls", "async", "slopio"]
+categories = ["web-programming::websocket", "network-programming", "asynchronous", "os::linux-apis"]
+exclude = [".github/", "autobahn/", "bench/"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [dependencies]
 slopio = "0.1"
