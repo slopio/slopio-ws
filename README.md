@@ -114,10 +114,16 @@ queues, or a few slow connections starve the others on the same thread.
 
 ```sh
 cargo test                 # unit tests and loopback, plain and kTLS
+(cd dst && cargo test)     # deterministic simulation: 2000 seeded worlds
 cargo +nightly fuzz run websocket   # and frame_decoder, roundtrip, http_head: fuzz/README.md
 autobahn/run.sh server     # Autobahn|Testsuite against our server
 autobahn/run.sh client     # our client against Autobahn
 ```
+
+`dst/` runs the server on slopio's simulated kernel and virtual time, against
+clients that stall, vanish, reset or break the protocol, all drawn from a seed.
+A failure prints its seed; `DST_SEED=<n>` replays it exactly, and
+`DST_SEEDS=<a>..<b>` explores others. Plain TCP and the server side only.
 
 `run.sh` uses a native `wstest` (`$WSTEST`, `~/.local/autobahn/pypy/bin/wstest`
 or `PATH`), else the docker/podman image, which is amd64 only. Latest results,

@@ -31,6 +31,13 @@ jobs:
           sudo modprobe tls
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           cargo test --locked --no-fail-fast
+      # The server on a simulated kernel: no kTLS, no real ring.
+      - name: Simulation
+        working-directory: dst
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
 
   # The Autobahn conformance suite, both ways: Autobahn as client against
   # examples/echo_server, and examples/autobahn_client against Autobahn's
