@@ -59,6 +59,19 @@ where
         .unwrap_or(Err(HandshakeError::Timeout))
 }
 
+/// Send an answer to the upgrade, for at most `handshake_timeout`: a peer that
+/// does not take it would otherwise hold the connection forever.
+async fn answer<W: TransportWrite>(
+    writer: &mut W,
+    config: &Config,
+    response: String,
+) -> Result<(), HandshakeError> {
+    within(config, async {
+        Ok(writer.send(response.into_bytes()).await.0?)
+    })
+    .await
+}
+
 impl std::error::Error for HandshakeError {}
 
 impl From<io::Error> for HandshakeError {
@@ -187,7 +200,7 @@ impl<T: Transport> Upgrade<T> {
                 let response = format!(
                     "HTTP/1.1 {status} {reason}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
                 );
-                let _ = writer.send(response.into_bytes()).await;
+                let _ = answer(&mut writer, &config, response).await;
                 let _ = writer.shutdown().await;
                 Err(HandshakeError::Invalid(why))
             }
@@ -245,7 +258,7 @@ impl<T: Transport> Upgrade<T> {
              Sec-WebSocket-Accept: {}\r\n{protocol}\r\n",
             accept_key(&self.key),
         );
-        self.writer.send(response.into_bytes()).await.0?;
+        answer(&mut self.writer, &self.config, response).await?;
         Ok(WebSocket::from_halves(
             self.reader,
             self.writer,
@@ -266,8 +279,11 @@ impl<T: Transport> Upgrade<T> {
         }
         let response =
             format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        self.writer.send(response.into_bytes()).await.0?;
-        self.writer.shutdown().await
+        match answer(&mut self.writer, &self.config, response).await {
+            Ok(()) => self.writer.shutdown().await,
+            Err(HandshakeError::Io(e)) => Err(e),
+            Err(e) => Err(io::Error::new(io::ErrorKind::TimedOut, e)),
+        }
     }
 }
 

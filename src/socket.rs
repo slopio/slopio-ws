@@ -55,9 +55,9 @@ pub struct Config {
     /// Largest reassembled message accepted, across all its fragments; a
     /// bigger one fails the connection with close code 1009. Default 4 MiB.
     pub max_message_size: usize,
-    /// One deadline for the whole HTTP upgrade, not per read, so a peer
-    /// dripping bytes cannot stretch it. Default 5 s, also the runtime's
-    /// cheapest timer.
+    /// One deadline for reading the whole HTTP upgrade, not per read, so a
+    /// peer dripping bytes cannot stretch it. A server's answer gets as long
+    /// again to go out. Default 5 s, also the runtime's cheapest timer.
     pub handshake_timeout: Duration,
     /// A connection that receives nothing for this long fails with
     /// `TimedOut`, and the peer is sent close code 1001. `None` keeps silent
