@@ -8,7 +8,7 @@ edition = "2024"
 # slopio-ws's examples, and slow the benchmarks they run.
 [dependencies]
 libc = "0.2"
-slopio = { version = "0.1", features = ["simulation"] }
+slopio = { version = "0.2", features = ["simulation"] }
 
 [dev-dependencies]
 slopio-ws = { path = ".." }

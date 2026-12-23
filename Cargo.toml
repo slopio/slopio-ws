@@ -1,6 +1,6 @@
 [package]
 name = "slopio-ws"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "WebSocket (RFC 6455) for the slopio io_uring runtime, over plain TCP or kernel TLS (kTLS)"
 license = "MIT"
@@ -14,8 +14,8 @@ exclude = [".github/", "autobahn/", "bench/"]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [dependencies]
-slopio = "0.1"
-slopio-tls = "0.1"
+slopio = "0.2"
+slopio-tls = "0.2"
 rustls = "0.23"
 aws-lc-rs = "1"
 

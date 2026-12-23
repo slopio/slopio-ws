@@ -639,7 +639,6 @@ fn run(seed: u64, journal: Option<&Slot>) -> Result<Report, String> {
             Sleep::during(Duration::from_millis(10)).await;
             drained
         },
-        None,
         |run| run(),
     );
 

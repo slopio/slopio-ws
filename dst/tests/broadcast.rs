@@ -400,7 +400,6 @@ fn run(seed: u64, journal: Option<&Slot>) -> Result<Report, String> {
             // The last sockets' closes are still to be submitted.
             Sleep::during(Duration::from_millis(10)).await;
         },
-        None,
         |run| run(),
     );
 
